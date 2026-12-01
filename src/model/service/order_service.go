@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	stdmath "math"
 	mathrand "math/rand/v2"
 	"strconv"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	scanner "github.com/GMWalletApp/ChainScanner"
 	"github.com/GMWalletApp/epusdt/config"
+	"github.com/GMWalletApp/epusdt/internal/diagnostics"
 	"github.com/GMWalletApp/epusdt/model/dao"
 	"github.com/GMWalletApp/epusdt/model/data"
 	"github.com/GMWalletApp/epusdt/model/mdb"
@@ -192,7 +194,28 @@ func replayAfterCreateError(requested *mdb.Orders, createErr error) (*response.C
 }
 
 // CreateTransaction creates a new payment order.
-func CreateTransaction(req *request.CreateTransactionRequest, apiKey *mdb.ApiKey) (*response.CreateTransactionResponse, error) {
+func CreateTransaction(req *request.CreateTransactionRequest, apiKey *mdb.ApiKey) (result *response.CreateTransactionResponse, createErr error) {
+	defer func() {
+		if req == nil || !diagnostics.Enabled() {
+			return
+		}
+		e := diagnostics.Event{Event: "order.create", MerchantOrder: req.OrderId}
+		if createErr != nil {
+			e.Outcome = "failed"
+			e.Code, _ = constant.ResolveErrno(createErr)
+		} else if result != nil {
+			e.Outcome = "accepted"
+			e.Trade = result.TradeId
+			e.Status = result.Status
+			e.Token = result.Token
+			e.Network = strings.ToLower(strings.TrimSpace(req.Network))
+			e.Amount = result.ActualAmount
+		}
+		diagnostics.Record(e)
+	}()
+	if req == nil || stdmath.IsNaN(req.Amount) || stdmath.IsInf(req.Amount, 0) {
+		return nil, constant.PayAmountErr
+	}
 	token := strings.ToUpper(strings.TrimSpace(req.Token))
 	currency := strings.ToUpper(strings.TrimSpace(req.Currency))
 	network := strings.ToLower(strings.TrimSpace(req.Network))
@@ -306,16 +329,17 @@ func CreateTransaction(req *request.CreateTransactionRequest, apiKey *mdb.ApiKey
 
 	tradeID := GenerateCode()
 	amount := math.MustParsePrecFloat64(decimalTokenAmount.InexactFloat64(), amountPrecision)
-	wallet, availableAmount, err := reserveAvailableWalletAndAmount(tradeID, network, token, amount, walletAddress)
+	wallet, err := reserveAvailableWalletAndAmount(tradeID, network, token, amount, walletAddress)
 	if err != nil {
 		return nil, err
 	}
+	defer wallet.release()
 	if wallet.ID == 0 {
 		return nil, constant.NotAvailableAmountErr
 	}
 
 	order.TradeId = tradeID
-	order.ActualAmount = availableAmount
+	order.ActualAmount = wallet.amount
 	order.ReceiveAddress = wallet.Address
 	order.Status = mdb.StatusWaitPay
 	if err = data.WithReceivingWallet(wallet.ID, func(tx *gorm.DB) error {
@@ -337,6 +361,7 @@ func orderProcessingWithAllowedStatuses(req *request.OrderProcessingRequest, all
 	gOrderProcessingLock.Lock()
 	defer gOrderProcessingLock.Unlock()
 	var release []mdb.Orders
+	var paid diagnostics.Event
 	err := dao.Mdb.Transaction(func(tx *gorm.DB) error {
 		var order mdb.Orders
 		if err := tx.Where("trade_id = ?", req.TradeId).Take(&order).Error; err != nil {
@@ -397,6 +422,7 @@ func orderProcessingWithAllowedStatuses(req *request.OrderProcessingRequest, all
 			}
 			release = append(release, sub)
 		}
+		paid = diagnostics.Event{Event: "order.settle", Outcome: "paid", Trade: order.TradeId, Parent: order.ParentTradeId, MerchantOrder: head.OrderId, Order: order.ID, Hash: req.BlockTransactionId, Network: order.Network, Token: order.Token, Amount: order.ActualAmount, Status: mdb.StatusPaySuccess}
 		release = append(release, order)
 		if head.ID != order.ID {
 			release = append(release, head)
@@ -406,6 +432,7 @@ func orderProcessingWithAllowedStatuses(req *request.OrderProcessingRequest, all
 	if err != nil {
 		return err
 	}
+	diagnostics.Record(paid)
 	for _, o := range release {
 		if hasTransactionLock(&o) {
 			if err := data.UnLockTransactionByTradeId(o.TradeId); err != nil {
@@ -416,8 +443,9 @@ func orderProcessingWithAllowedStatuses(req *request.OrderProcessingRequest, all
 	return nil
 }
 
-// EnsurePaymentWatch is wired during bootstrap before the HTTP server starts.
-var EnsurePaymentWatch func(network, address string) error
+// AcquirePaymentWatch registers an address before allocation. Release it after the
+// invoice write so periodic reconciliation sees either the allocation or the order.
+var AcquirePaymentWatch func(network, address string) (release func(), err error)
 
 func shuffleWalletAddressesRandom(wallets []mdb.WalletAddress) {
 	mathrand.Shuffle(len(wallets), func(i, j int) {
@@ -428,51 +456,68 @@ func shuffleWalletAddressesRandom(wallets []mdb.WalletAddress) {
 // shuffleWalletAddresses randomizes lock-try order. Tests may replace it.
 var shuffleWalletAddresses = shuffleWalletAddressesRandom
 
-// ReserveAvailableWalletAndAmount finds and locks a network+address+token+amount pair.
-func ReserveAvailableWalletAndAmount(tradeID string, network string, token string, amount float64, walletAddress []mdb.WalletAddress) (string, float64, error) {
-	wallet, reservedAmount, err := reserveAvailableWalletAndAmount(tradeID, network, token, amount, walletAddress)
-	return wallet.Address, reservedAmount, err
+type walletReservation struct {
+	mdb.WalletAddress
+	amount       float64
+	releaseWatch func()
 }
 
-func reserveAvailableWalletAndAmount(tradeID string, network string, token string, amount float64, walletAddress []mdb.WalletAddress) (mdb.WalletAddress, float64, error) {
+func (r walletReservation) release() {
+	if r.releaseWatch != nil {
+		r.releaseWatch()
+	}
+}
+
+// ReserveAvailableWalletAndAmount finds and locks a network+address+token+amount pair.
+func ReserveAvailableWalletAndAmount(tradeID string, network string, token string, amount float64, walletAddress []mdb.WalletAddress) (string, float64, error) {
+	wallet, err := reserveAvailableWalletAndAmount(tradeID, network, token, amount, walletAddress)
+	defer wallet.release()
+	return wallet.Address, wallet.amount, err
+}
+
+func reserveAvailableWalletAndAmount(tradeID string, network string, token string, amount float64, walletAddress []mdb.WalletAddress) (walletReservation, error) {
 	availableAmount := amount
 	amountPrecision := data.GetAmountPrecision()
 	shuffleWalletAddresses(walletAddress)
 
-	tryLockWalletFunc := func(targetAmount float64) (mdb.WalletAddress, error) {
+	tryLockWalletFunc := func(targetAmount float64) (walletReservation, error) {
 		for _, address := range walletAddress {
 			normalizedAddress := normalizeOrderAddressByNetwork(network, address.Address)
-			if EnsurePaymentWatch != nil {
-				if err := EnsurePaymentWatch(network, normalizedAddress); err != nil {
-					return mdb.WalletAddress{}, err
+			candidate := walletReservation{WalletAddress: address, amount: targetAmount}
+			if AcquirePaymentWatch != nil {
+				var err error
+				candidate.releaseWatch, err = AcquirePaymentWatch(network, normalizedAddress)
+				if err != nil {
+					return walletReservation{}, err
 				}
 			}
 			err := data.LockTransaction(network, normalizedAddress, token, tradeID, targetAmount, config.GetOrderExpirationTimeDuration())
 			if err == nil {
-				address.Address = normalizedAddress
-				return address, nil
+				candidate.Address = normalizedAddress
+				return candidate, nil
 			}
+			candidate.release()
 			if errors.Is(err, data.ErrTransactionLocked) {
 				continue
 			}
-			return mdb.WalletAddress{}, err
+			return walletReservation{}, err
 		}
-		return mdb.WalletAddress{}, nil
+		return walletReservation{}, nil
 	}
 
 	for i := 0; i < IncrementalMaximumNumber; i++ {
 		wallet, err := tryLockWalletFunc(availableAmount)
 		if err != nil {
-			return mdb.WalletAddress{}, 0, err
+			return walletReservation{}, err
 		}
 		if wallet.Address != "" {
-			return wallet, availableAmount, nil
+			return wallet, nil
 		}
 		decimalOldAmount := decimal.NewFromFloat(availableAmount)
 		decimalIncr := decimal.New(1, int32(-amountPrecision))
 		availableAmount = math.MustParsePrecFloat64(decimalOldAmount.Add(decimalIncr).InexactFloat64(), amountPrecision)
 	}
-	return mdb.WalletAddress{}, availableAmount, nil
+	return walletReservation{amount: availableAmount}, nil
 }
 
 // GenerateCode creates a unique trade id.
@@ -570,6 +615,7 @@ func submitManualPaymentForOrder(order *mdb.Orders, blockTransactionId string, a
 
 	verifiedBlockTransactionID, err := ValidateManualOrderPayment(order, blockTransactionId)
 	if err != nil {
+		diagnostics.Record(diagnostics.Event{Event: "order.manual_verify", Trade: order.TradeId, Order: order.ID, Network: order.Network, Outcome: "verification_failed", MerchantOrder: order.OrderId, Parent: order.ParentTradeId})
 		var rspErr *constant.RspError
 		if errors.As(err, &rspErr) {
 			return nil, err
@@ -676,7 +722,7 @@ func SwitchNetwork(req *request.SwitchNetworkRequest) (*response.CheckoutCounter
 	}
 
 	// 2. Same token+network as parent → mark selected and return
-	if strings.EqualFold(parent.Token, token) && strings.EqualFold(parent.Network, network) {
+	if isOnChainOrder(parent.PayProvider) && strings.EqualFold(parent.Token, token) && strings.EqualFold(parent.Network, network) {
 		if err := data.SelectCheckoutOrder(dao.Mdb, parent.TradeId, parent, false); err != nil {
 			return nil, err
 		}
@@ -684,7 +730,7 @@ func SwitchNetwork(req *request.SwitchNetworkRequest) (*response.CheckoutCounter
 	}
 
 	// 3. Existing active sub-order for this token+network → return it
-	existing, err := data.GetSubOrderByTokenNetwork(parent.TradeId, token, network)
+	existing, err := data.GetSubOrderByTokenNetworkAndProvider(parent.TradeId, token, network, mdb.PaymentProviderOnChain)
 	if err != nil {
 		return nil, err
 	}
@@ -731,10 +777,11 @@ func SwitchNetwork(req *request.SwitchNetworkRequest) (*response.CheckoutCounter
 
 	subTradeID := GenerateCode()
 	amount := math.MustParsePrecFloat64(decimalTokenAmount.InexactFloat64(), data.GetAmountPrecision())
-	wallet, availableAmount, err := reserveAvailableWalletAndAmount(subTradeID, network, token, amount, walletAddress)
+	wallet, err := reserveAvailableWalletAndAmount(subTradeID, network, token, amount, walletAddress)
 	if err != nil {
 		return nil, err
 	}
+	defer wallet.release()
 	if wallet.ID == 0 {
 		return nil, constant.NotAvailableAmountErr
 	}
@@ -746,7 +793,7 @@ func SwitchNetwork(req *request.SwitchNetworkRequest) (*response.CheckoutCounter
 		ParentTradeId:   parent.TradeId,
 		Amount:          parent.Amount,
 		Currency:        parent.Currency,
-		ActualAmount:    availableAmount,
+		ActualAmount:    wallet.amount,
 		ReceiveAddress:  wallet.Address,
 		Token:           token,
 		Network:         network,
@@ -797,16 +844,17 @@ func completeWaitSelectOrder(parent *mdb.Orders, token string, network string) (
 	}
 
 	amount := math.MustParsePrecFloat64(decimalTokenAmount.InexactFloat64(), data.GetAmountPrecision())
-	wallet, availableAmount, err := reserveAvailableWalletAndAmount(parent.TradeId, network, token, amount, walletAddress)
+	wallet, err := reserveAvailableWalletAndAmount(parent.TradeId, network, token, amount, walletAddress)
 	if err != nil {
 		return nil, err
 	}
+	defer wallet.release()
 	if wallet.ID == 0 {
 		return nil, constant.NotAvailableAmountErr
 	}
 
 	err = data.WithReceivingWallet(wallet.ID, func(tx *gorm.DB) error {
-		updated, err := data.CompleteWaitSelectOrderWithTransaction(tx, parent.TradeId, network, token, wallet.Address, availableAmount)
+		updated, err := data.CompleteWaitSelectOrderWithTransaction(tx, parent.TradeId, network, token, wallet.Address, wallet.amount)
 		if err == nil && !updated {
 			return constant.OrderStatusConflict
 		}

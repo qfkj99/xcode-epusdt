@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/GMWalletApp/epusdt/config"
+	"github.com/GMWalletApp/epusdt/middleware"
 	"github.com/GMWalletApp/epusdt/model/dao"
 	"github.com/GMWalletApp/epusdt/model/data"
 	"github.com/GMWalletApp/epusdt/model/mdb"
@@ -155,6 +156,7 @@ func setupTestEnv(t *testing.T) *echo.Echo {
 	})
 
 	e := echo.New()
+	e.IPExtractor = echo.ExtractIPDirect()
 	RegisterRoute(e)
 	return e
 }
@@ -355,6 +357,137 @@ func TestCreateOrderGmpayRejectsPrivateNotifyURL(t *testing.T) {
 	}
 }
 
+func TestCreateOrderGmpayRejectsNonFiniteAmount(t *testing.T) {
+	e := setupTestEnv(t)
+	values := signGmpayFormValues(url.Values{
+		"order_id":   {"test-infinite-amount-001"},
+		"amount":     {"Inf"},
+		"token":      {"usdt"},
+		"currency":   {"cny"},
+		"network":    {"tron"},
+		"notify_url": {"https://93.184.216.34/notify"},
+	})
+
+	rec := doFormPost(e, "/payments/gmpay/v1/order/create-transaction", values)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-finite amount, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp map[string]interface{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if got := int(resp["status_code"].(float64)); got != 10004 {
+		t.Fatalf("status_code = %d, want 10004; response=%v", got, resp)
+	}
+}
+
+func TestCreateOrderEpayRejectsNonFiniteAmount(t *testing.T) {
+	e := setupTestEnv(t)
+	for _, money := range []string{"Inf", "-Inf", "NaN"} {
+		t.Run(money, func(t *testing.T) {
+			values := signEpayValues(url.Values{
+				"pid":          {"1"},
+				"name":         {"epay-non-finite"},
+				"type":         {"alipay"},
+				"money":        {money},
+				"out_trade_no": {"test-epay-non-finite-" + money},
+				"notify_url":   {"https://93.184.216.34/notify"},
+			})
+			req := httptest.NewRequest(http.MethodGet, "/payments/epay/v1/order/create-transaction/submit.php?"+values.Encode(), nil)
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("money=%q: expected 400, got %d: %s", money, rec.Code, rec.Body.String())
+			}
+			var resp map[string]interface{}
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatal(err)
+			}
+			if got := int(resp["status_code"].(float64)); got != 10004 {
+				t.Fatalf("money=%q: status_code = %d, want 10004; response=%v", money, got, resp)
+			}
+		})
+	}
+}
+
+func TestCreateOrderGmpayWhitelistUsesDirectPeerByDefault(t *testing.T) {
+	e := setupTestEnv(t)
+	useRspErrorHTTPStatuses(e)
+	if err := dao.Mdb.Model(&mdb.ApiKey{}).Where("pid = ?", testAPIToken).Update("ip_whitelist", "198.51.100.8").Error; err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(signBody(map[string]interface{}{
+		"order_id":   "whitelist-forwarded-ip",
+		"amount":     1.0,
+		"token":      "usdt",
+		"currency":   "cny",
+		"network":    "solana",
+		"notify_url": "https://93.184.216.34/notify",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/payments/gmpay/v1/order/create-transaction", strings.NewReader(string(body)))
+	req.RemoteAddr = "203.0.113.50:43120"
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	req.Header.Set(echo.HeaderXForwardedFor, "198.51.100.8")
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("forged X-Forwarded-For passed merchant IP whitelist: HTTP %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestCreateOrderGmpayWhitelistWithTrustedProxy(t *testing.T) {
+	e := setupTestEnv(t)
+	useRspErrorHTTPStatuses(e)
+	extract, err := middleware.NewClientIPExtractor("192.0.2.10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.IPExtractor = extract
+	if err := dao.Mdb.Model(&mdb.ApiKey{}).Where("pid = ?", testAPIToken).Update("ip_whitelist", "198.51.100.8").Error; err != nil {
+		t.Fatal(err)
+	}
+	for i, tt := range []struct {
+		name       string
+		peer       string
+		forwarded  string
+		invalidSig bool
+		want       int
+	}{
+		{"unlisted private peer", "10.20.30.40:43120", "198.51.100.8", false, http.StatusUnauthorized},
+		{"unlisted loopback peer", "127.0.0.1:43120", "198.51.100.8", false, http.StatusUnauthorized},
+		{"unlisted intermediate proxy", "192.0.2.10:43120", "198.51.100.8, 10.20.30.40", false, http.StatusUnauthorized},
+		{"trusted proxy", "192.0.2.10:43120", "198.51.100.8", false, http.StatusOK},
+		{"trusted proxy invalid signature", "192.0.2.10:43120", "198.51.100.8", true, http.StatusUnauthorized},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			payload := signBody(map[string]interface{}{
+				"order_id": fmt.Sprintf("proxy-whitelist-%d", i), "amount": 1.0,
+				"token": "usdt", "currency": "cny", "network": "solana",
+				"notify_url": "https://93.184.216.34/notify",
+			})
+			if tt.invalidSig {
+				payload["signature"] = "invalid"
+			}
+			body, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/payments/gmpay/v1/order/create-transaction", strings.NewReader(string(body)))
+			req.RemoteAddr = tt.peer
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			req.Header.Set(echo.HeaderXForwardedFor, tt.forwarded)
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+			if rec.Code != tt.want {
+				t.Fatalf("HTTP %d, want %d: %s", rec.Code, tt.want, rec.Body.String())
+			}
+		})
+	}
+}
+
 func TestPublicJSONBindErrorUsesParamsErrno(t *testing.T) {
 	e := setupTestEnv(t)
 
@@ -430,6 +563,24 @@ func signGmpayFormValues(values url.Values) url.Values {
 	sig, _ := sign.GetHMACSHA256(params, testAPIToken)
 	values.Set("signature", sig)
 	return values
+}
+
+func TestResolveEPayTypeSelectorSupportsDottedTokenSymbol(t *testing.T) {
+	setupTestEnv(t)
+	if err := dao.Mdb.Create(&mdb.ChainToken{
+		Network:         mdb.NetworkPolygon,
+		Symbol:          "USDC.e",
+		ContractAddress: "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174",
+		Decimals:        6,
+		Enabled:         true,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	token, network, matched, err := resolveEPayTypeSelector("usdc.e.polygon")
+	if err != nil || !matched || token != "usdc.e" || network != mdb.NetworkPolygon {
+		t.Fatalf("selector result token=%q network=%q matched=%t err=%v", token, network, matched, err)
+	}
 }
 
 func TestCreateOrderGmpayV1RejectsLegacyMD5Signature(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -35,13 +36,13 @@ const EPayOrderQueryPath = "/payments/epay/v1/order/create-transaction/api.php"
 // request token/network/default resolution.
 func resolveEPayTypeSelector(rawType string) (string, string, bool, error) {
 	rawType = strings.TrimSpace(rawType)
-	if rawType == "" || strings.Count(rawType, ".") != 1 {
+	separator := strings.LastIndex(rawType, ".")
+	if rawType == "" || separator <= 0 || separator == len(rawType)-1 {
 		return "", "", false, nil
 	}
 
-	parts := strings.SplitN(rawType, ".", 2)
-	token := strings.TrimSpace(parts[0])
-	network := strings.ToLower(strings.TrimSpace(parts[1]))
+	token := strings.TrimSpace(rawType[:separator])
+	network := strings.ToLower(strings.TrimSpace(rawType[separator+1:]))
 	if token == "" || network == "" {
 		return "", "", false, nil
 	}
@@ -107,9 +108,7 @@ func RegisterRouteWithScanner(e *echo.Echo, connection config.ScannerConnection)
 	// removed — the default seeded api_key is always available, and
 	// having two sources of truth led to inbound/outbound sig mismatch.
 	epayV1 := paymentRoute.Group("/epay/v1")
-	// Legacy querieOrder endpoint used by EasyPay-compatible clients that
-	// confirm a notify by asking the gateway for the order state.
-	epayV1.Match([]string{http.MethodPost, http.MethodGet}, "/order/create-transaction/api.php", comm.Ctrl.QueryEPayOrder)
+	epayV1.Match([]string{http.MethodGet, http.MethodPost}, "/order/create-transaction/api.php", epayOrderQuery)
 	epayV1.Match([]string{http.MethodPost, http.MethodGet}, "/order/create-transaction/submit.php", func(ctx echo.Context) error {
 		params := make(map[string]interface{})
 		copyParams := func(values map[string][]string) {
@@ -223,7 +222,7 @@ func RegisterRouteWithScanner(e *echo.Echo, connection config.ScannerConnection)
 		}
 
 		amountFloat, err := strconv.ParseFloat(money, 64)
-		if err != nil {
+		if err != nil || math.IsNaN(amountFloat) || math.IsInf(amountFloat, 0) {
 			return comm.Ctrl.FailJson(ctx, constant.PayAmountErr)
 		}
 
@@ -365,6 +364,7 @@ func registerAdminRoutes(e *echo.Echo, connection config.ScannerConnection) {
 	authed.GET("/dashboard/recent-orders", admin.Ctrl.RecentOrders)
 
 	// Settings
+	authed.GET("/diagnostics/export", admin.Ctrl.ExportDiagnostics)
 	authed.GET("/settings", admin.Ctrl.ListSettings)
 	authed.GET("/settings/rate/status", admin.Ctrl.RateStatus)
 	authed.POST("/settings/rate/refresh", admin.Ctrl.RefreshRates)

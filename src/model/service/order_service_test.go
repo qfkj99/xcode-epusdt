@@ -240,12 +240,12 @@ func TestCreateTransactionWatchesShuffledWalletBeforeLock(t *testing.T) {
 		t.Fatalf("add wallet 2: %v", err)
 	}
 
-	previousWatch := EnsurePaymentWatch
-	t.Cleanup(func() { EnsurePaymentWatch = previousWatch })
+	previousWatch := AcquirePaymentWatch
+	t.Cleanup(func() { AcquirePaymentWatch = previousWatch })
 	watchUnavailable := errors.New("subscription unavailable")
 	var watchErr error = watchUnavailable
 	var watchCalls int
-	EnsurePaymentWatch = func(network, address string) error {
+	AcquirePaymentWatch = func(network, address string) (func(), error) {
 		watchCalls++
 		if network != mdb.NetworkTron || address != testutil.SecondTronAddress {
 			t.Fatalf("subscription = %s/%s, want tron/wallet_shuffle_2", network, address)
@@ -254,7 +254,7 @@ func TestCreateTransactionWatchesShuffledWalletBeforeLock(t *testing.T) {
 		if err != nil || owner != "" {
 			t.Fatalf("reservation before subscription: owner=%q err=%v", owner, err)
 		}
-		return watchErr
+		return nil, watchErr
 	}
 
 	req := newCreateTransactionRequest("order_shuffle_1", 1)
@@ -1947,15 +1947,15 @@ func TestWalletRemovedDuringNewAddressAssignment(t *testing.T) {
 				}
 			}
 
-			previous := EnsurePaymentWatch
-			t.Cleanup(func() { EnsurePaymentWatch = previous })
+			previous := AcquirePaymentWatch
+			t.Cleanup(func() { AcquirePaymentWatch = previous })
 			// Interleave the wallet change after selection, exactly when the
 			// scanner acknowledges the watch and before the order is persisted.
-			EnsurePaymentWatch = func(string, string) error {
+			AcquirePaymentWatch = func(string, string) (func(), error) {
 				if path == "sub-order" {
-					return data.DeleteWalletAddressById(wallet.ID)
+					return nil, data.DeleteWalletAddressById(wallet.ID)
 				}
-				return data.ChangeWalletAddressStatus(wallet.ID, mdb.TokenStatusDisable)
+				return nil, data.ChangeWalletAddressStatus(wallet.ID, mdb.TokenStatusDisable)
 			}
 			if path == "create" {
 				_, err = CreateTransaction(newCreateTransactionRequest("merchant", 1), nil)
@@ -1978,5 +1978,46 @@ func TestWalletRemovedDuringNewAddressAssignment(t *testing.T) {
 				t.Fatalf("unexpected orders after rollback: %+v", stored)
 			}
 		})
+	}
+}
+
+func TestSwitchNetworkDoesNotReuseHostedChildForOnChainTarget(t *testing.T) {
+	defer testutil.SetupTestDatabases(t)()
+
+	parent := &mdb.Orders{
+		TradeId:        "switch-provider-boundary-parent",
+		OrderId:        "switch-provider-boundary-parent",
+		Amount:         100,
+		Currency:       "CNY",
+		ActualAmount:   100,
+		ReceiveAddress: "0x1111111111111111111111111111111111111111",
+		Token:          "USDT",
+		Network:        mdb.NetworkEthereum,
+		Status:         mdb.StatusWaitPay,
+		PayProvider:    mdb.PaymentProviderOnChain,
+	}
+	if err := dao.Mdb.Create(parent).Error; err != nil {
+		t.Fatal(err)
+	}
+	hosted := &mdb.Orders{
+		TradeId:        "switch-provider-boundary-hosted",
+		OrderId:        "switch-provider-boundary-hosted",
+		ParentTradeId:  parent.TradeId,
+		Amount:         parent.Amount,
+		Currency:       parent.Currency,
+		ActualAmount:   0.15,
+		ReceiveAddress: "OKPAY",
+		Token:          "USDT",
+		Network:        mdb.NetworkTron,
+		Status:         mdb.StatusWaitPay,
+		PayProvider:    mdb.PaymentProviderOkPay,
+	}
+	if err := dao.Mdb.Create(hosted).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := SwitchNetwork(&request.SwitchNetworkRequest{TradeId: parent.TradeId, Token: "USDT", Network: mdb.NetworkTron})
+	if !errors.Is(err, constant.SubOrderLimitExceeded) {
+		t.Fatalf("switch returned response=%+v err=%v, want provider-aware sub-order limit", resp, err)
 	}
 }
